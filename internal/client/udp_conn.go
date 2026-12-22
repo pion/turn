@@ -265,9 +265,11 @@ func (c *UDPConn) WriteTo(payload []byte, addr net.Addr) (int, error) { //nolint
 }
 
 func (c *UDPConn) awaitPermission(perm *permission, addr net.Addr) {
-	err := errTryAgain
-	for i := 0; i < maxRetryAttempts && errors.Is(err, errTryAgain); i++ {
-		err = c.createPermission(perm, addr)
+	var err error
+	for range maxRetryAttempts {
+		if err = c.createPermission(perm, addr); !errors.Is(err, errTryAgain) {
+			break
+		}
 	}
 	if err != nil {
 		c.log.Warnf("Failed to create permission for %s: %s", addr, err)
