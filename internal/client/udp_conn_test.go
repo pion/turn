@@ -766,3 +766,61 @@ func TestCreatePermissions(t *testing.T) {
 		assert.Equal(t, stun.CodeForbidden, turnErr.ErrorCodeAttr.Code)
 	})
 }
+
+func TestUDPConnWriteToPermission(t *testing.T) {
+	createPermission := stun.NewType(stun.MethodCreatePermission, stun.ClassRequest)
+	createPermissionError := stun.NewType(stun.MethodCreatePermission, stun.ClassErrorResponse)
+	sendIndication := stun.NewType(stun.MethodSend, stun.ClassIndication)
+
+	sent := make(chan stun.MessageType, 10)
+	responses := make(chan *stun.Message)
+	conn := UDPConn{
+		allocation: allocation{
+			client: &mockClient{
+				startTransaction: func(msg *stun.Message) *Transaction {
+					sent <- msg.Type
+					tr := NewTransaction(&TransactionConfig{})
+					go func() { tr.WriteResult(TransactionResult{Msg: <-responses}) }()
+
+					return tr
+				},
+				performTransaction: func(msg *stun.Message, _ net.Addr, _ bool, _ context.Context) (TransactionResult, error) {
+					sent <- msg.Type
+
+					return TransactionResult{Msg: &stun.Message{}}, nil
+				},
+				writeTo: func(data []byte, _ net.Addr) (int, error) {
+					msg := &stun.Message{Raw: data}
+					assert.NoError(t, msg.Decode())
+					sent <- msg.Type
+
+					return len(data), nil
+				},
+			},
+			permMap: newPermissionMap(),
+			log:     logging.NewDefaultLoggerFactory().NewLogger("test"),
+		},
+		bindingMgr: newBindingManager(),
+	}
+	peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234}
+
+	// The payload is sent right behind the request, without waiting for the response.
+	_, err := conn.WriteTo([]byte("Hello"), peer)
+	assert.NoError(t, err)
+	assert.Equal(t, createPermission, <-sent)
+	assert.Equal(t, sendIndication, <-sent)
+
+	// A stale nonce is retried right away, a refused permission on the next write.
+	responses <- stun.MustBuild(createPermissionError, stun.CodeStaleNonce, stun.NewNonce("nonce"))
+	assert.Equal(t, createPermission, <-sent)
+	responses <- stun.MustBuild(createPermissionError, stun.CodeForbidden)
+	assert.Eventually(t, func() bool { return len(conn.permMap.addrs()) == 0 }, time.Second, time.Millisecond)
+	_, err = conn.WriteTo([]byte("Hello"), peer)
+	assert.NoError(t, err)
+	assert.Equal(t, createPermission, <-sent)
+	assert.Equal(t, sendIndication, <-sent)
+
+	// The channel is bound once the permission is granted.
+	responses <- stun.MustBuild(stun.NewType(stun.MethodCreatePermission, stun.ClassSuccessResponse))
+	assert.Equal(t, stun.NewType(stun.MethodChannelBind, stun.ClassRequest), <-sent)
+}

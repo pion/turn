@@ -15,6 +15,7 @@ type permState int32
 
 const (
 	permStateIdle permState = iota
+	permStateRequested
 	permStatePermitted
 )
 
@@ -26,6 +27,10 @@ type permission struct {
 
 func (p *permission) setState(state permState) {
 	atomic.StoreInt32((*int32)(&p.st), int32(state))
+}
+
+func (p *permission) compareAndSwapState(from, to permState) bool {
+	return atomic.CompareAndSwapInt32((*int32)(&p.st), int32(from), int32(to))
 }
 
 func (p *permission) state() permState {
