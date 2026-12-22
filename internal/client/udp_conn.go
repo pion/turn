@@ -46,6 +46,7 @@ type UDPConn struct {
 	closeCh                chan struct{}     // Thread-safe
 	closeMutex             sync.Mutex        // Thread-safe
 	bindingRefreshInterval time.Duration     // Read-only
+	asyncCreatePermission  bool              // Read-only
 	allocation
 }
 
@@ -56,6 +57,7 @@ func NewUDPConn(config *AllocationConfig) *UDPConn {
 		readCh:                 make(chan *inboundData, maxReadQueueSize),
 		closeCh:                make(chan struct{}),
 		bindingRefreshInterval: defaultBindingRefreshInterval,
+		asyncCreatePermission:  config.AsyncCreatePermission,
 		allocation: allocation{
 			client:      config.Client,
 			relayedAddr: config.RelayedAddr,
@@ -208,21 +210,23 @@ func (c *UDPConn) WriteTo(payload []byte, addr net.Addr) (int, error) { //nolint
 		c.permMap.insert(addr, perm)
 	}
 
-	if perm.compareAndSwapState(permStateIdle, permStateRequested) {
-		// Don't wait for the response, which takes a round trip to the server. The payload is sent
-		// right behind the request, so the server usually has the permission when it arrives.
-		tr, startErr := c.startCreatePermissions(addr)
-		if startErr != nil {
-			c.permMap.delete(addr)
-
-			return 0, startErr
+	permitted := true
+	if c.asyncCreatePermission {
+		permitted, err = c.requestPermission(perm, addr)
+	} else {
+		for range maxRetryAttempts {
+			// This blocks until the server responds to the first request for this IP address.
+			if err = c.createPermission(perm, addr); !errors.Is(err, errTryAgain) {
+				break
+			}
 		}
-		go c.awaitPermission(perm, addr, tr)
+	}
+	if err != nil {
+		return 0, err
 	}
 
 	// Bind channel, unless the permission is still pending. The server would refuse to bind a channel
 	// to a peer that it doesn't permit, and a refused binding isn't retried.
-	permitted := perm.state() == permStatePermitted
 	bound, ok := c.bindingMgr.findByAddr(addr)
 	if permitted && !ok {
 		bound = c.bindingMgr.create(addr)
@@ -266,6 +270,22 @@ func (c *UDPConn) WriteTo(payload []byte, addr net.Addr) (int, error) { //nolint
 	return len(payload), nil
 }
 
+// requestPermission requests a permission for addr, unless that already happened. It doesn't wait for
+// the response, and returns whether the permission has been granted.
+func (c *UDPConn) requestPermission(perm *permission, addr net.Addr) (bool, error) {
+	if perm.compareAndSwapState(permStateIdle, permStateRequested) {
+		tr, err := c.startCreatePermissions(addr)
+		if err != nil {
+			c.permMap.delete(addr)
+
+			return false, err
+		}
+		go c.awaitPermission(perm, addr, tr)
+	}
+
+	return perm.state() == permStatePermitted, nil
+}
+
 // awaitPermission waits for the response to a permission request, and then binds a channel to addr.
 // If the server refuses the permission, the next write requests it again.
 func (c *UDPConn) awaitPermission(perm *permission, addr net.Addr, tr *Transaction) {
@@ -281,7 +301,10 @@ func (c *UDPConn) awaitPermission(perm *permission, addr net.Addr, tr *Transacti
 	}
 
 	perm.setState(permStatePermitted)
-	c.maybeBind(c.bindingMgr.create(addr))
+	// A ChannelBind request sent after closing could bind the channel on the client's next allocation.
+	if !c.isClosed() {
+		c.maybeBind(c.bindingMgr.create(addr))
+	}
 }
 
 // Close closes the connection.

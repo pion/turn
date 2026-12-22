@@ -767,7 +767,7 @@ func TestCreatePermissions(t *testing.T) {
 	})
 }
 
-func TestUDPConnWriteToPermission(t *testing.T) {
+func TestUDPConnAsyncCreatePermission(t *testing.T) {
 	createPermission := stun.NewType(stun.MethodCreatePermission, stun.ClassRequest)
 	createPermissionError := stun.NewType(stun.MethodCreatePermission, stun.ClassErrorResponse)
 	sendIndication := stun.NewType(stun.MethodSend, stun.ClassIndication)
@@ -800,7 +800,8 @@ func TestUDPConnWriteToPermission(t *testing.T) {
 			permMap: newPermissionMap(),
 			log:     logging.NewDefaultLoggerFactory().NewLogger("test"),
 		},
-		bindingMgr: newBindingManager(),
+		bindingMgr:            newBindingManager(),
+		asyncCreatePermission: true,
 	}
 	peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234}
 
@@ -809,12 +810,18 @@ func TestUDPConnWriteToPermission(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, createPermission, <-sent)
 	assert.Equal(t, sendIndication, <-sent)
+	assert.Empty(t, conn.bindingMgr.all(), "the channel isn't bound while the permission is pending")
 
 	// A stale nonce is retried right away, a refused permission on the next write.
 	responses <- stun.MustBuild(createPermissionError, stun.CodeStaleNonce, stun.NewNonce("nonce"))
 	assert.Equal(t, createPermission, <-sent)
+	assert.Empty(t, conn.permMap.addrs(), "a pending permission isn't refreshed")
 	responses <- stun.MustBuild(createPermissionError, stun.CodeForbidden)
-	assert.Eventually(t, func() bool { return len(conn.permMap.addrs()) == 0 }, time.Second, time.Millisecond)
+	assert.Eventually(t, func() bool {
+		_, ok := conn.permMap.find(peer)
+
+		return !ok
+	}, time.Second, time.Millisecond)
 	_, err = conn.WriteTo([]byte("Hello"), peer)
 	assert.NoError(t, err)
 	assert.Equal(t, createPermission, <-sent)

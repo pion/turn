@@ -53,6 +53,15 @@ type ClientConfig struct {
 	// PermissionTimeout sets the refresh interval of permissions. Defaults to 2 minutes.
 	PermissionRefreshInterval time.Duration
 
+	// AsyncCreatePermission makes WriteTo on the allocated UDP connection send the payload right
+	// behind the CreatePermission request, instead of waiting for the response. By default, the
+	// first write to every peer IP address blocks for at least one round trip to the server.
+	//
+	// The server discards packets that arrive before the permission is installed. If it refuses the
+	// permission, WriteTo doesn't return an error, and the next write requests the permission again.
+	// Client.CreatePermission still waits for the response, and returns an error if it's refused.
+	AsyncCreatePermission bool
+
 	// RequestedAddressFamily is the address family to request in allocations (IPv4 or IPv6).
 	// If not specified (zero value), the client will attempt to infer from the PacketConn's
 	// local address, falling back to IPv4 if inference fails. See RFC 6156.
@@ -98,6 +107,7 @@ type Client struct {
 	permissionRefreshInterval time.Duration
 	bindingRefreshInterval    time.Duration
 	bindingCheckInterval      time.Duration
+	asyncCreatePermission     bool // Read-only
 }
 
 // inferAddressFamilyFromConn attempts to determine the address
@@ -251,6 +261,7 @@ func NewClient(config *ClientConfig) (*Client, error) { //nolint:gocyclo,cyclop
 		permissionRefreshInterval: config.PermissionRefreshInterval,
 		bindingRefreshInterval:    config.bindingRefreshInterval,
 		bindingCheckInterval:      config.bindingCheckInterval,
+		asyncCreatePermission:     config.AsyncCreatePermission,
 	}
 
 	return client, nil
@@ -527,6 +538,7 @@ func (c *Client) AllocateWithContext(ctx context.Context) (net.PacketConn, error
 		PermissionRefreshInterval: c.permissionRefreshInterval,
 		BindingRefreshInterval:    c.bindingRefreshInterval,
 		BindingCheckInterval:      c.bindingCheckInterval,
+		AsyncCreatePermission:     c.asyncCreatePermission,
 	})
 	c.setRelayedUDPConn(relayedConn)
 	c.setReservationToken(reservationToken)

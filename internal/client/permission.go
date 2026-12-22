@@ -66,13 +66,17 @@ func (m *permissionMap) delete(addr net.Addr) {
 	delete(m.permMap, ipnet.FingerprintAddr(addr))
 }
 
+// addrs returns the addresses to refresh. That doesn't include pending permissions, since the server
+// could refuse them, which would fail the refresh for all addresses.
 func (m *permissionMap) addrs() []net.Addr {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
 
 	addrs := []net.Addr{}
 	for _, p := range m.permMap {
-		addrs = append(addrs, p.addr)
+		if p.state() != permStateRequested {
+			addrs = append(addrs, p.addr)
+		}
 	}
 
 	return addrs

@@ -435,25 +435,24 @@ func TestServer(t *testing.T) { //nolint:maintidx
 		err = client.CreatePermission(whiteAddr, blackAddr)
 		assert.ErrorContains(t, err, "error", "deny permission for mixed whitelisted and blacklisted peers")
 
-		// WriteTo creates the permission implicitly, but doesn't wait for the response. If the
-		// server refuses the permission, it drops the data.
+		// Implicit CreatePermission for ChannelBindRequests: WriteTo always tries to bind a channel
 		_, err = relayConn.WriteTo([]byte("Hello"), whiteAddr)
 		assert.NoError(t, err, "write to whitelisted peer address succeeds - 1")
 
 		_, err = relayConn.WriteTo([]byte("Hello"), blackAddr)
-		assert.NoError(t, err, "write to blacklisted peer address is dropped by the server - 1")
+		assert.ErrorContains(t, err, "error", "write to blacklisted peer address fails - 1")
 
 		_, err = relayConn.WriteTo([]byte("Hello"), whiteAddr)
 		assert.NoError(t, err, "write to whitelisted peer address succeeds - 2")
 
 		_, err = relayConn.WriteTo([]byte("Hello"), blackAddr)
-		assert.NoError(t, err, "write to blacklisted peer address is dropped by the server - 2")
+		assert.ErrorContains(t, err, "error", "write to blacklisted peer address fails - 2")
 
 		_, err = relayConn.WriteTo([]byte("Hello"), whiteAddr)
 		assert.NoError(t, err, "write to whitelisted peer address succeeds - 3")
 
 		_, err = relayConn.WriteTo([]byte("Hello"), blackAddr)
-		assert.NoError(t, err, "write to blacklisted peer address is dropped by the server - 3")
+		assert.ErrorContains(t, err, "error", "write to blacklisted peer address fails - 3")
 
 		// Let the previous transaction terminate
 		time.Sleep(200 * time.Millisecond)
@@ -488,25 +487,24 @@ func TestServer(t *testing.T) { //nolint:maintidx
 		err = client2.CreatePermission(blackAddr)
 		assert.ErrorContains(t, err, "error", "deny permission from filtered source to blacklisted peer")
 
-		// WriteTo creates the permission implicitly, but doesn't wait for the response. If the
-		// server refuses the permission, it drops the data.
+		// Implicit CreatePermission for ChannelBindRequests: WriteTo always tries to bind a channel
 		_, err = relayConn2.WriteTo([]byte("Hello"), whiteAddr)
-		assert.NoError(t, err, "write from filtered source to whitelisted peer is dropped by the server - 1")
+		assert.ErrorContains(t, err, "error", "write from filtered source to whitelisted peer fails - 1")
 
 		_, err = relayConn2.WriteTo([]byte("Hello"), blackAddr)
-		assert.NoError(t, err, "write from filtered source to blacklisted peer is dropped by the server - 1")
+		assert.ErrorContains(t, err, "error", "write from filtered source to blacklisted peer fails - 1")
 
 		_, err = relayConn2.WriteTo([]byte("Hello"), whiteAddr)
-		assert.NoError(t, err, "write from filtered source to whitelisted peer is dropped by the server - 2")
+		assert.ErrorContains(t, err, "error", "write from filtered source to whitelisted peer fails - 2")
 
 		_, err = relayConn2.WriteTo([]byte("Hello"), blackAddr)
-		assert.NoError(t, err, "write from filtered source to blacklisted peer is dropped by the server - 2")
+		assert.ErrorContains(t, err, "error", "write from filtered source to blacklisted peer fails - 2")
 
 		_, err = relayConn2.WriteTo([]byte("Hello"), whiteAddr)
-		assert.NoError(t, err, "write from filtered source to whitelisted peer is dropped by the server - 3")
+		assert.ErrorContains(t, err, "error", "write from filtered source to whitelisted peer fails - 3")
 
 		_, err = relayConn2.WriteTo([]byte("Hello"), blackAddr)
-		assert.NoError(t, err, "write from filtered source to blacklisted peer is dropped by the server - 3")
+		assert.ErrorContains(t, err, "error", "write from filtered source to blacklisted peer fails - 3")
 
 		// Let the previous transaction terminate
 		time.Sleep(200 * time.Millisecond)
