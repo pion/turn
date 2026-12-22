@@ -54,12 +54,9 @@ type ClientConfig struct {
 	PermissionRefreshInterval time.Duration
 
 	// AsyncCreatePermission makes WriteTo on the allocated UDP connection send the payload right
-	// behind the CreatePermission request, instead of waiting for the response. By default, the
-	// first write to every peer IP address blocks for at least one round trip to the server.
-	//
-	// The server discards packets that arrive before the permission is installed. If it refuses the
-	// permission, WriteTo doesn't return an error, and the next write requests the permission again.
-	// Client.CreatePermission still waits for the response, and returns an error if it's refused.
+	// behind the CreatePermission request, instead of waiting for the response. The server discards
+	// packets that arrive before the permission is installed, and WriteTo doesn't return an error if
+	// the server refuses the permission.
 	AsyncCreatePermission bool
 
 	// RequestedAddressFamily is the address family to request in allocations (IPv4 or IPv6).
@@ -107,7 +104,7 @@ type Client struct {
 	permissionRefreshInterval time.Duration
 	bindingRefreshInterval    time.Duration
 	bindingCheckInterval      time.Duration
-	asyncCreatePermission     bool // Read-only
+	asyncCreatePermission     bool
 }
 
 // inferAddressFamilyFromConn attempts to determine the address
@@ -630,22 +627,6 @@ func (c *Client) PerformTransactionWithContext(msg *stun.Message, to net.Addr, i
 		return client.TransactionResult{}, err
 	}
 
-	tr, err := c.StartTransaction(msg, to, ignoreResult)
-	// If ignoreResult is true, get the transaction going and return immediately
-	if err != nil || ignoreResult {
-		return client.TransactionResult{}, err
-	}
-
-	defer c.removeTransaction(tr.Key)
-
-	res := tr.WaitForResult(ctx)
-
-	return res, res.Err
-}
-
-// StartTransaction sends a STUN request and returns without waiting for the response.
-// Unless ignoreResult is set, the result can be read from the returned transaction.
-func (c *Client) StartTransaction(msg *stun.Message, to net.Addr, ignoreResult bool) (*client.Transaction, error) {
 	trKey := b64.StdEncoding.EncodeToString(msg.TransactionID[:])
 
 	raw := make([]byte, len(msg.Raw))
@@ -671,12 +652,24 @@ func (c *Client) StartTransaction(msg *stun.Message, to net.Addr, ignoreResult b
 	if err != nil {
 		c.removeTransaction(trKey)
 
-		return nil, err
+		return client.TransactionResult{}, err
 	}
 
 	tr.StartRtxTimer(c.onRtxTimeout)
 
-	return tr, nil
+	// If ignoreResult is true, get the transaction going and return immediately
+	if ignoreResult {
+		return client.TransactionResult{}, nil
+	}
+
+	defer c.removeTransaction(trKey)
+
+	res := tr.WaitForResult(ctx)
+	if res.Err != nil {
+		return res, res.Err
+	}
+
+	return res, nil
 }
 
 func (c *Client) removeTransaction(trKey string) (*client.Transaction, bool) {

@@ -15,22 +15,18 @@ type permState int32
 
 const (
 	permStateIdle permState = iota
-	permStateRequested
 	permStatePermitted
 )
 
 type permission struct {
-	addr  net.Addr
-	st    permState    // Thread-safe (atomic op)
-	mutex sync.RWMutex // Thread-safe
+	addr      net.Addr
+	st        permState    // Thread-safe (atomic op)
+	requested atomic.Bool  // Set once the permission is requested asynchronously
+	mutex     sync.RWMutex // Thread-safe
 }
 
 func (p *permission) setState(state permState) {
 	atomic.StoreInt32((*int32)(&p.st), int32(state))
-}
-
-func (p *permission) compareAndSwapState(from, to permState) bool {
-	return atomic.CompareAndSwapInt32((*int32)(&p.st), int32(from), int32(to))
 }
 
 func (p *permission) state() permState {
@@ -66,17 +62,13 @@ func (m *permissionMap) delete(addr net.Addr) {
 	delete(m.permMap, ipnet.FingerprintAddr(addr))
 }
 
-// addrs returns the addresses to refresh. That doesn't include pending permissions, since the server
-// could refuse them, which would fail the refresh for all addresses.
 func (m *permissionMap) addrs() []net.Addr {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
 
 	addrs := []net.Addr{}
 	for _, p := range m.permMap {
-		if p.state() != permStateRequested {
-			addrs = append(addrs, p.addr)
-		}
+		addrs = append(addrs, p.addr)
 	}
 
 	return addrs

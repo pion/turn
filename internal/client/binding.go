@@ -96,15 +96,9 @@ func (mgr *bindingManager) assignChannelNumber() uint16 {
 	return n
 }
 
-// create returns the existing binding if there already is one for addr. A second channel for the same
-// peer would make the server reject the ChannelBind request, which closes the allocation.
 func (mgr *bindingManager) create(addr net.Addr) *binding {
 	mgr.mutex.Lock()
 	defer mgr.mutex.Unlock()
-
-	if b, ok := mgr.addrMap[addr.String()]; ok {
-		return b
-	}
 
 	b := &binding{
 		number:       mgr.assignChannelNumber(),

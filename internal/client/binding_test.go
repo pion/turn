@@ -84,11 +84,3 @@ func TestBindingManager(t *testing.T) {
 		assert.False(t, ok, "should fail")
 	})
 }
-
-func TestBindingManagerCreateReturnsExistingBinding(t *testing.T) {
-	bm := newBindingManager()
-	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234}
-
-	assert.Same(t, bm.create(addr), bm.create(addr))
-	assert.Len(t, bm.all(), 1)
-}

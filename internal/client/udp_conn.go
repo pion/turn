@@ -210,55 +210,49 @@ func (c *UDPConn) WriteTo(payload []byte, addr net.Addr) (int, error) { //nolint
 		c.permMap.insert(addr, perm)
 	}
 
-	permitted := true
-	if c.asyncCreatePermission {
-		permitted, err = c.requestPermission(perm, addr)
-	} else {
-		for range maxRetryAttempts {
-			// This blocks until the server responds to the first request for this IP address.
-			if err = c.createPermission(perm, addr); !errors.Is(err, errTryAgain) {
-				break
+	if c.asyncCreatePermission && perm.state() != permStatePermitted {
+		if perm.requested.CompareAndSwap(false, true) {
+			// The server handles this request before the payload, but its response is ignored. The
+			// goroutine sends another one to find out if the server grants the permission.
+			if err = c.sendCreatePermission(true, addr); err != nil {
+				c.permMap.delete(addr)
+
+				return 0, err
 			}
+			go c.awaitPermission(perm, addr)
+		}
+
+		return c.sendIndication(payload, addr)
+	}
+
+	for range maxRetryAttempts {
+		// c.createPermission() would block, per destination IP (, or perm),
+		// until the perm state becomes "requested". Purpose of this is to
+		// guarantee the order of packets (within the same perm).
+		// Note that CreatePermission transaction may not be complete before
+		// all the data transmission. This is done assuming that the request
+		// will be most likely successful and we can tolerate some loss of
+		// UDP packet (or reorder), inorder to minimize the latency in most cases.
+		if err = c.createPermission(perm, addr); !errors.Is(err, errTryAgain) {
+			break
 		}
 	}
 	if err != nil {
 		return 0, err
 	}
 
-	// Bind channel, unless the permission is still pending. The server would refuse to bind a channel
-	// to a peer that it doesn't permit, and a refused binding isn't retried.
+	// Bind channel
 	bound, ok := c.bindingMgr.findByAddr(addr)
-	if permitted && !ok {
+	if !ok {
 		bound = c.bindingMgr.create(addr)
 	}
 
-	//nolint:nestif
-	if !permitted || !bound.ok() {
+	if !bound.ok() {
 		// Try to establish an initial binding with the server.
 		// Writes still occur via indications meanwhile.
-		if permitted {
-			c.maybeBind(bound)
-		}
+		c.maybeBind(bound)
 
-		// Send data using SendIndication
-		peerAddr := addr2PeerAddress(addr)
-		var msg *stun.Message
-		msg, err = stun.Build(
-			stun.TransactionID,
-			stun.NewType(stun.MethodSend, stun.ClassIndication),
-			proto.Data(payload),
-			peerAddr,
-			stun.Fingerprint,
-		)
-		if err != nil {
-			return 0, err
-		}
-
-		if _, err = c.client.WriteTo(msg.Raw, c.serverAddr); err != nil {
-			return 0, err
-		}
-
-		return len(payload), nil
+		return c.sendIndication(payload, addr)
 	}
 
 	// Binding is ready beyond this point, so send over it.
@@ -270,41 +264,33 @@ func (c *UDPConn) WriteTo(payload []byte, addr net.Addr) (int, error) { //nolint
 	return len(payload), nil
 }
 
-// requestPermission requests a permission for addr, unless that already happened. It doesn't wait for
-// the response, and returns whether the permission has been granted.
-func (c *UDPConn) requestPermission(perm *permission, addr net.Addr) (bool, error) {
-	if perm.compareAndSwapState(permStateIdle, permStateRequested) {
-		tr, err := c.startCreatePermissions(addr)
-		if err != nil {
-			c.permMap.delete(addr)
-
-			return false, err
-		}
-		go c.awaitPermission(perm, addr, tr)
-	}
-
-	return perm.state() == permStatePermitted, nil
-}
-
-// awaitPermission waits for the response to a permission request, and then binds a channel to addr.
-// If the server refuses the permission, the next write requests it again.
-func (c *UDPConn) awaitPermission(perm *permission, addr net.Addr, tr *Transaction) {
-	err := c.finishCreatePermissions(tr)
-	for i := 1; i < maxRetryAttempts && errors.Is(err, errTryAgain); i++ {
-		err = c.CreatePermissions(addr)
+func (c *UDPConn) awaitPermission(perm *permission, addr net.Addr) {
+	err := errTryAgain
+	for i := 0; i < maxRetryAttempts && errors.Is(err, errTryAgain); i++ {
+		err = c.createPermission(perm, addr)
 	}
 	if err != nil {
 		c.log.Warnf("Failed to create permission for %s: %s", addr, err)
-		c.permMap.delete(addr)
+	}
+}
 
-		return
+func (c *UDPConn) sendIndication(payload []byte, addr net.Addr) (int, error) {
+	msg, err := stun.Build(
+		stun.TransactionID,
+		stun.NewType(stun.MethodSend, stun.ClassIndication),
+		proto.Data(payload),
+		addr2PeerAddress(addr),
+		stun.Fingerprint,
+	)
+	if err != nil {
+		return 0, err
 	}
 
-	perm.setState(permStatePermitted)
-	// A ChannelBind request sent after closing could bind the channel on the client's next allocation.
-	if !c.isClosed() {
-		c.maybeBind(c.bindingMgr.create(addr))
+	if _, err = c.client.WriteTo(msg.Raw, c.serverAddr); err != nil {
+		return 0, err
 	}
+
+	return len(payload), nil
 }
 
 // Close closes the connection.
@@ -404,15 +390,10 @@ func addr2PeerAddress(addr net.Addr) proto.PeerAddress {
 // CreatePermissions Issues a CreatePermission request for the supplied addresses
 // as described in https://datatracker.ietf.org/doc/html/rfc5766#section-9
 func (a *allocation) CreatePermissions(addrs ...net.Addr) error {
-	tr, err := a.startCreatePermissions(addrs...)
-	if err != nil {
-		return err
-	}
-
-	return a.finishCreatePermissions(tr)
+	return a.sendCreatePermission(false, addrs...)
 }
 
-func (a *allocation) startCreatePermissions(addrs ...net.Addr) (*Transaction, error) {
+func (a *allocation) sendCreatePermission(dontWait bool, addrs ...net.Addr) error {
 	setters := []stun.Setter{
 		stun.TransactionID,
 		stun.NewType(stun.MethodCreatePermission, stun.ClassRequest),
@@ -431,23 +412,19 @@ func (a *allocation) startCreatePermissions(addrs ...net.Addr) (*Transaction, er
 
 	msg, err := stun.Build(setters...)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	return a.client.StartTransaction(msg, a.serverAddr, false)
-}
-
-func (a *allocation) finishCreatePermissions(tr *Transaction) error {
-	trRes := tr.WaitForResult(context.TODO())
-	if trRes.Err != nil {
-		return trRes.Err
+	trRes, err := a.client.PerformTransactionWithContext(msg, a.serverAddr, dontWait, context.TODO())
+	if err != nil || dontWait {
+		return err
 	}
 
 	res := trRes.Msg
 
 	if res.Type.Class == stun.ClassErrorResponse {
 		var code stun.ErrorCodeAttribute
-		if err := code.GetFrom(res); err == nil {
+		if err = code.GetFrom(res); err == nil {
 			if code.Code == stun.CodeStaleNonce {
 				a.setNonceFromMsg(res)
 
