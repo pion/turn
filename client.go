@@ -53,14 +53,9 @@ type ClientConfig struct {
 	// PermissionTimeout sets the refresh interval of permissions. Defaults to 2 minutes.
 	PermissionRefreshInterval time.Duration
 
-	// AsyncCreatePermission stops WriteTo on the allocated UDP connection from blocking. By default,
-	// the first write to a peer IP address requests a permission, and waits a round trip for the
-	// server's response before sending the payload. With this option, the payload is sent right behind
-	// the request. The server usually receives the request first, installs the permission, and then
-	// relays the payload as usual.
-	//
-	// The payload is only lost if the request is lost, arrives late or is rejected. WriteTo doesn't
-	// return an error in that case.
+	// AsyncCreatePermission makes the first WriteTo to a peer send the payload right behind the
+	// CreatePermission request, instead of waiting a round trip for the response. If the request is
+	// lost or rejected, the payload is lost too, and WriteTo doesn't return an error.
 	AsyncCreatePermission bool
 
 	// RequestedAddressFamily is the address family to request in allocations (IPv4 or IPv6).
