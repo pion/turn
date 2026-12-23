@@ -11,9 +11,10 @@ import (
 	"github.com/pion/stun/v4"
 )
 
-// Client is an interface for the public turn.Client in order to break cyclic dependencies.
+// Client provides the operations used by TURN allocations.
 type Client interface {
 	WriteTo(data []byte, to net.Addr) (int, error)
-	PerformTransactionWithContext(msg *stun.Message, to net.Addr, dontWait bool, ctx context.Context) (TransactionResult, error)
+	StartTransaction(msg *stun.Message, to net.Addr) (*Transaction, error)
+	PerformTransactionWithContext(msg *stun.Message, to net.Addr, ignoreResult bool, ctx context.Context) (TransactionResult, error)
 	OnDeallocated(relayedAddr net.Addr)
 }

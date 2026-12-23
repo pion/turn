@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -488,9 +489,7 @@ func TestUDPConn(t *testing.T) { // nolint:maintidx,cyclop,gocyclo
 		}
 
 		pm := newPermissionMap()
-		assert.True(t, pm.insert(addr, &permission{
-			st: permStatePermitted,
-		}))
+		pm.getOrCreate(addr).markPermitted()
 
 		bm := newBindingManager()
 		binding := bm.create(addr)
@@ -565,7 +564,7 @@ func TestUDPConn(t *testing.T) { // nolint:maintidx,cyclop,gocyclo
 		serverAddr := &net.UDPAddr{IP: net.ParseIP("10.0.0.1"), Port: 3478}
 
 		pm := newPermissionMap()
-		assert.True(t, pm.insert(addr, &permission{st: permStatePermitted}))
+		pm.getOrCreate(addr).markPermitted()
 
 		bm := newBindingManager()
 		bound := bm.create(addr)
@@ -765,4 +764,181 @@ func TestCreatePermissions(t *testing.T) {
 		assert.True(t, errors.As(err, &turnErr), "should return a TurnError")
 		assert.Equal(t, stun.CodeForbidden, turnErr.ErrorCodeAttr.Code)
 	})
+}
+
+func permissionTestConn(client *mockClient, async bool) *UDPConn {
+	return &UDPConn{
+		allocation: allocation{
+			client:  client,
+			permMap: newPermissionMap(),
+			_nonce:  stun.NewNonce("nonce"),
+			log:     logging.NewDefaultLoggerFactory().NewLogger("test"),
+		},
+		bindingMgr:            newBindingManager(),
+		asyncCreatePermission: async,
+	}
+}
+
+func TestUDPConnAsyncCreatePermission(t *testing.T) {
+	const writers = 16
+	peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234}
+	var requests, indications atomic.Int32
+	release := make(chan struct{})
+	tr := NewTransaction(&TransactionConfig{})
+	conn := permissionTestConn(&mockClient{
+		startTransaction: func(*stun.Message, net.Addr) (*Transaction, error) {
+			requests.Add(1)
+			<-release
+
+			return tr, nil
+		},
+		writeTo: func(data []byte, _ net.Addr) (int, error) {
+			select {
+			case <-release:
+			default:
+				return 0, errFake
+			}
+			indications.Add(1)
+
+			return len(data), nil
+		},
+	}, true)
+
+	// Start all writers together, targeting different ports on the same IP.
+	var ready sync.WaitGroup
+	ready.Add(writers)
+	results := make(chan error, writers)
+	for i := range writers {
+		go func() {
+			ready.Done()
+			ready.Wait()
+			_, err := conn.WriteTo([]byte("data"), &net.UDPAddr{IP: peer.IP, Port: peer.Port + i})
+			results <- err
+		}()
+	}
+
+	// Writes wait for the request to be sent, then proceed before its response.
+	assert.Eventually(t, func() bool { return requests.Load() > 0 }, time.Second, time.Millisecond)
+	if perm, ok := conn.permMap.find(peer); assert.True(t, ok) {
+		assert.False(t, perm.requested.Load())
+	}
+	close(release)
+	assert.Eventually(t, func() bool { return len(results) == writers }, time.Second, time.Millisecond)
+	assert.Equal(t, int32(1), requests.Load())
+	assert.Equal(t, int32(writers), indications.Load())
+
+	for range len(results) {
+		assert.NoError(t, <-results)
+	}
+	success := stun.MustBuild(stun.NewType(stun.MethodCreatePermission, stun.ClassSuccessResponse))
+	tr.WriteResult(TransactionResult{Msg: success})
+	assert.Eventually(t, func() bool {
+		perm, ok := conn.permMap.find(peer)
+
+		return ok && perm.state() == permStatePermitted
+	}, time.Second, time.Millisecond)
+}
+
+func completedTransaction(result TransactionResult) *Transaction {
+	tr := NewTransaction(&TransactionConfig{})
+	tr.WriteResult(result)
+
+	return tr
+}
+
+func TestPermissionRetryAfterRemoval(t *testing.T) {
+	peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234}
+	success := TransactionResult{Msg: stun.MustBuild(stun.NewType(stun.MethodCreatePermission, stun.ClassSuccessResponse))}
+	client := &mockClient{
+		startTransaction: func(*stun.Message, net.Addr) (*Transaction, error) {
+			return completedTransaction(success), nil
+		},
+		performTransaction: func(*stun.Message, net.Addr, bool, context.Context) (TransactionResult, error) {
+			return success, nil
+		},
+	}
+
+	for _, tt := range []struct {
+		name    string
+		async   bool
+		refused bool
+	}{
+		{"sync write failure", false, false},
+		{"async write failure", true, false},
+		{"async refusal", true, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			conn := permissionTestConn(client, tt.async)
+			// The waiting writer still holds the entry that the failed writer removed.
+			old := conn.permMap.getOrCreate(peer)
+			if tt.refused {
+				old.requested.Store(true)
+				refused := stun.MustBuild(stun.NewType(stun.MethodCreatePermission, stun.ClassErrorResponse), stun.CodeForbidden)
+				conn.awaitPermission(old, peer, completedTransaction(TransactionResult{Msg: refused}))
+			} else {
+				conn.permMap.delete(peer)
+			}
+
+			create := conn.createPermission
+			if tt.async {
+				create = conn.requestPermission
+			}
+			assert.NoError(t, create(old, peer))
+			assert.Eventually(t, func() bool {
+				current, ok := conn.permMap.find(peer)
+
+				return ok && current.state() == permStatePermitted
+			}, time.Second, time.Millisecond)
+		})
+	}
+}
+
+func TestUDPConnCreatePermissionStaleNonce(t *testing.T) {
+	peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234}
+	stale := stun.MustBuild(stun.NewType(stun.MethodCreatePermission, stun.ClassErrorResponse),
+		stun.CodeStaleNonce, stun.NewNonce("new nonce"))
+	for _, tt := range []struct {
+		name  string
+		async bool
+		stale int32
+	}{
+		{"sync", false, 1},
+		{"async", true, 1},
+		{"async retries exhausted", true, maxRetryAttempts},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests atomic.Int32
+			respond := func(msg *stun.Message) TransactionResult {
+				if msg.Type.Method == stun.MethodCreatePermission && requests.Add(1) <= tt.stale {
+					return TransactionResult{Msg: stale}
+				}
+
+				return TransactionResult{Msg: stun.MustBuild(stun.NewType(msg.Type.Method, stun.ClassSuccessResponse))}
+			}
+			conn := permissionTestConn(&mockClient{
+				startTransaction: func(msg *stun.Message, _ net.Addr) (*Transaction, error) {
+					return completedTransaction(respond(msg)), nil
+				},
+				performTransaction: func(msg *stun.Message, _ net.Addr, _ bool, _ context.Context) (TransactionResult, error) {
+					return respond(msg), nil
+				},
+			}, tt.async)
+
+			_, err := conn.WriteTo([]byte("1"), peer)
+			assert.NoError(t, err)
+			assert.Eventually(t, func() bool {
+				perm, ok := conn.permMap.find(peer)
+				if tt.stale == maxRetryAttempts {
+					return !ok && requests.Load() == maxRetryAttempts
+				}
+
+				return ok && perm.state() == permStatePermitted
+			}, time.Second, time.Millisecond)
+
+			// Only an exhausted retry budget should require a new request.
+			_, err = conn.WriteTo([]byte("2"), peer)
+			assert.NoError(t, err)
+			assert.Equal(t, tt.stale+1, requests.Load())
+		})
+	}
 }

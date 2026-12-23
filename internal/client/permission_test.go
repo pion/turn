@@ -13,11 +13,11 @@ import (
 )
 
 func TestPermission(t *testing.T) {
-	t.Run("Getter and setter", func(t *testing.T) {
+	t.Run("Mark permitted", func(t *testing.T) {
 		perm := &permission{}
 
 		assert.Equal(t, permStateIdle, perm.state())
-		perm.setState(permStatePermitted)
+		perm.markPermitted()
 		assert.Equal(t, permStatePermitted, perm.state())
 	})
 }
@@ -28,32 +28,31 @@ func TestPermissionMap(t *testing.T) {
 		assert.NotNil(t, pm)
 		assert.NotNil(t, pm.permMap)
 
-		perm1 := &permission{st: permStateIdle}
-		perm2 := &permission{st: permStatePermitted}
-		perm3 := &permission{st: permStateIdle}
 		udpAddr1, _ := net.ResolveUDPAddr("udp", "1.2.3.4:5000")
 		udpAddr2, _ := net.ResolveUDPAddr("udp", "5.6.7.8:8888")
 		tcpAddr, _ := net.ResolveTCPAddr("tcp", "7.8.9.10:5000")
-		assert.True(t, pm.insert(udpAddr1, perm1))
+		perm1 := pm.getOrCreate(udpAddr1)
 		assert.Equal(t, 1, len(pm.permMap))
-		assert.True(t, pm.insert(udpAddr2, perm2))
+		perm2 := pm.getOrCreate(udpAddr2)
+		perm2.markPermitted()
+		assert.Same(t, perm2, pm.getOrCreate(&net.UDPAddr{IP: udpAddr2.IP, Port: 9999}))
 		assert.Equal(t, 2, len(pm.permMap))
-		assert.True(t, pm.insert(tcpAddr, perm3))
+		perm3 := pm.getOrCreate(tcpAddr)
 		assert.Equal(t, 3, len(pm.permMap))
 
 		perms, ok := pm.find(udpAddr1)
 		assert.True(t, ok)
-		assert.Equal(t, perm1, perms)
+		assert.Same(t, perm1, perms)
 		assert.Equal(t, permStateIdle, perms.st)
 
 		perms, ok = pm.find(udpAddr2)
 		assert.True(t, ok)
-		assert.Equal(t, perm2, perms)
+		assert.Same(t, perm2, perms)
 		assert.Equal(t, permStatePermitted, perms.st)
 
 		perms, ok = pm.find(tcpAddr)
 		assert.True(t, ok)
-		assert.Equal(t, perm3, perms)
+		assert.Same(t, perm3, perms)
 		assert.Equal(t, permStateIdle, perms.st)
 
 		addrs := pm.addrs()

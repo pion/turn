@@ -73,9 +73,7 @@ func TestTCPConn(t *testing.T) {
 		}
 
 		pm := newPermissionMap()
-		assert.True(t, pm.insert(addr, &permission{
-			st: permStatePermitted,
-		}))
+		pm.getOrCreate(addr).markPermitted()
 
 		loggerFactory := logging.NewDefaultLoggerFactory()
 		log := loggerFactory.NewLogger("test")

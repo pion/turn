@@ -6,7 +6,6 @@ package client
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -200,21 +199,8 @@ func (a *TCPAllocation) DialTCP(network string, lAddr, rAddr *net.TCPAddr) (*TCP
 
 // DialTCPWithConn acts like DialWithConn for TCP networks.
 func (a *TCPAllocation) DialTCPWithConn(conn net.Conn, _ string, rAddr *net.TCPAddr) (*TCPConn, error) {
-	var err error
-
-	// Check if we have a permission for the destination IP addr
-	perm, ok := a.permMap.find(rAddr)
-	if !ok {
-		perm = &permission{}
-		a.permMap.insert(rAddr, perm)
-	}
-
-	for range maxRetryAttempts {
-		if err = a.createPermission(perm, rAddr); !errors.Is(err, errTryAgain) {
-			break
-		}
-	}
-	if err != nil {
+	perm := a.permMap.getOrCreate(rAddr)
+	if err := a.createPermission(perm, rAddr); err != nil {
 		return nil, err
 	}
 

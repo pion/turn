@@ -20,13 +20,13 @@ const (
 
 type permission struct {
 	addr      net.Addr
-	st        permState    // Thread-safe (atomic op)
-	requested atomic.Bool  // Set once the permission is requested asynchronously
-	mutex     sync.RWMutex // Thread-safe
+	st        permState   // Thread-safe (atomic op)
+	requested atomic.Bool // Set once an asynchronous request has been sent
+	mutex     sync.Mutex  // Serializes permission creation for this IP
 }
 
-func (p *permission) setState(state permState) {
-	atomic.StoreInt32((*int32)(&p.st), int32(state))
+func (p *permission) markPermitted() {
+	atomic.StoreInt32((*int32)(&p.st), int32(permStatePermitted))
 }
 
 func (p *permission) state() permState {
@@ -39,13 +39,38 @@ type permissionMap struct {
 	mutex   sync.RWMutex
 }
 
-func (m *permissionMap) insert(addr net.Addr, p *permission) bool {
+func (m *permissionMap) getOrCreate(addr net.Addr) *permission {
+	if p, ok := m.find(addr); ok {
+		return p
+	}
+
+	key := ipnet.FingerprintAddr(addr)
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
-	p.addr = addr
-	m.permMap[ipnet.FingerprintAddr(addr)] = p
 
-	return true
+	// Another writer may have created the permission since the first lookup.
+	if p, ok := m.permMap[key]; ok {
+		return p
+	}
+
+	p := &permission{addr: addr}
+	m.permMap[key] = p
+
+	return p
+}
+
+// lockCurrent returns the locked permission for addr. A previous writer may
+// have removed the entry after a failed request while we waited for its lock.
+func (m *permissionMap) lockCurrent(addr net.Addr, perm *permission) *permission {
+	for {
+		perm.mutex.Lock()
+		current := m.getOrCreate(addr)
+		if current == perm {
+			return perm
+		}
+		perm.mutex.Unlock()
+		perm = current
+	}
 }
 
 func (m *permissionMap) find(addr net.Addr) (*permission, bool) {

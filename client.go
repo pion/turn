@@ -520,7 +520,7 @@ func (c *Client) AllocateWithContext(ctx context.Context) (net.PacketConn, error
 
 	//nolint: contextcheck
 	relayedConn = client.NewUDPConn(&client.AllocationConfig{
-		Client:                    c,
+		Client:                    allocationClient{c},
 		RelayedAddr:               relayedAddr,
 		MappedAddr:                mappedAddr,
 		ServerAddr:                c.turnServerAddr,
@@ -571,7 +571,7 @@ func (c *Client) AllocateTCPWithContext(ctx context.Context) (*client.TCPAllocat
 	}
 
 	allocation = client.NewTCPAllocation(&client.AllocationConfig{
-		Client:      c,
+		Client:      allocationClient{c},
 		RelayedAddr: relayedAddr,
 		MappedAddr:  mappedAddr,
 		ServerAddr:  c.turnServerAddr,
@@ -626,6 +626,30 @@ func (c *Client) PerformTransactionWithContext(msg *stun.Message, to net.Addr, i
 		return client.TransactionResult{}, err
 	}
 
+	tr, err := c.startTransaction(msg, to, ignoreResult)
+	// If ignoreResult is true, get the transaction going and return immediately
+	if err != nil || ignoreResult {
+		return client.TransactionResult{}, err
+	}
+
+	defer c.removeTransaction(tr.Key)
+
+	res := tr.WaitForResult(ctx)
+
+	return res, res.Err
+}
+
+// allocationClient lets allocations start transactions without exposing
+// the internal transaction type on the public Client.
+type allocationClient struct{ *Client }
+
+func (c allocationClient) StartTransaction(msg *stun.Message, to net.Addr) (*client.Transaction, error) {
+	return c.startTransaction(msg, to, false)
+}
+
+// startTransaction sends a STUN request and returns without waiting for the response.
+// Unless ignoreResult is set, the result can be read from the returned transaction.
+func (c *Client) startTransaction(msg *stun.Message, to net.Addr, ignoreResult bool) (*client.Transaction, error) {
 	trKey := b64.StdEncoding.EncodeToString(msg.TransactionID[:])
 
 	raw := make([]byte, len(msg.Raw))
@@ -651,24 +675,12 @@ func (c *Client) PerformTransactionWithContext(msg *stun.Message, to net.Addr, i
 	if err != nil {
 		c.removeTransaction(trKey)
 
-		return client.TransactionResult{}, err
+		return nil, err
 	}
 
 	tr.StartRtxTimer(c.onRtxTimeout)
 
-	// If ignoreResult is true, get the transaction going and return immediately
-	if ignoreResult {
-		return client.TransactionResult{}, nil
-	}
-
-	defer c.removeTransaction(trKey)
-
-	res := tr.WaitForResult(ctx)
-	if res.Err != nil {
-		return res, res.Err
-	}
-
-	return res, nil
+	return tr, nil
 }
 
 func (c *Client) removeTransaction(trKey string) (*client.Transaction, bool) {
