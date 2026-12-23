@@ -194,6 +194,51 @@ func TestClientNonceExpiration(t *testing.T) {
 	assert.NoError(t, server.Close())
 }
 
+func TestClientAsyncCreatePermission(t *testing.T) {
+	loopback := net.IPv4(127, 0, 0, 1)
+	udpListener, err := net.ListenPacket("udp4", "127.0.0.1:0") // nolint: noctx
+	require.NoError(t, err)
+	server, err := NewServer(ServerConfig{
+		AuthHandler: func(ra *RequestAttributes) (userID string, key []byte, ok bool) {
+			return ra.Username, GenerateAuthKey(ra.Username, ra.Realm, "pass"), true
+		},
+		PacketConnConfigs: []PacketConnConfig{{
+			PacketConn: udpListener,
+			RelayAddressGenerator: &RelayAddressGeneratorStatic{
+				RelayAddress: loopback,
+				Address:      loopback.String(),
+			},
+			PermissionHandler: func(net.Addr, net.IP) bool { return false },
+		}},
+		Realm: "pion.ly",
+	})
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, server.Close()) }()
+
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0") // nolint: noctx
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, conn.Close()) }()
+	client, err := NewClient(&ClientConfig{
+		Conn:                  conn,
+		TURNServerAddr:        udpListener.LocalAddr().String(),
+		Username:              "foo",
+		Password:              "pass",
+		AsyncCreatePermission: true,
+	})
+	require.NoError(t, err)
+	defer client.Close()
+	require.NoError(t, client.Listen())
+	relayConn, err := client.Allocate()
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, relayConn.Close()) }()
+
+	// The server refuses the permission, but WriteTo doesn't wait for the response.
+	peer := &net.UDPAddr{IP: loopback, Port: 1234}
+	_, err = relayConn.WriteTo([]byte("Hello"), peer)
+	assert.NoError(t, err)
+	assert.Error(t, client.CreatePermission(peer))
+}
+
 // Create a TCP-based allocation and verify allocation can be created.
 func TestTCPClient(t *testing.T) {
 	// Setup server

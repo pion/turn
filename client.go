@@ -53,6 +53,11 @@ type ClientConfig struct {
 	// PermissionTimeout sets the refresh interval of permissions. Defaults to 2 minutes.
 	PermissionRefreshInterval time.Duration
 
+	// AsyncCreatePermission makes the first WriteTo to a peer send the payload right behind the
+	// CreatePermission request, instead of waiting a round trip for the response. If the request is
+	// lost or rejected, the payload is lost too, and WriteTo doesn't return an error.
+	AsyncCreatePermission bool
+
 	// RequestedAddressFamily is the address family to request in allocations (IPv4 or IPv6).
 	// If not specified (zero value), the client will attempt to infer from the PacketConn's
 	// local address, falling back to IPv4 if inference fails. See RFC 6156.
@@ -98,6 +103,7 @@ type Client struct {
 	permissionRefreshInterval time.Duration
 	bindingRefreshInterval    time.Duration
 	bindingCheckInterval      time.Duration
+	asyncCreatePermission     bool
 }
 
 // inferAddressFamilyFromConn attempts to determine the address
@@ -251,6 +257,7 @@ func NewClient(config *ClientConfig) (*Client, error) { //nolint:gocyclo,cyclop
 		permissionRefreshInterval: config.PermissionRefreshInterval,
 		bindingRefreshInterval:    config.bindingRefreshInterval,
 		bindingCheckInterval:      config.bindingCheckInterval,
+		asyncCreatePermission:     config.AsyncCreatePermission,
 	}
 
 	return client, nil
@@ -527,6 +534,7 @@ func (c *Client) AllocateWithContext(ctx context.Context) (net.PacketConn, error
 		PermissionRefreshInterval: c.permissionRefreshInterval,
 		BindingRefreshInterval:    c.bindingRefreshInterval,
 		BindingCheckInterval:      c.bindingCheckInterval,
+		AsyncCreatePermission:     c.asyncCreatePermission,
 	})
 	c.setRelayedUDPConn(relayedConn)
 	c.setReservationToken(reservationToken)

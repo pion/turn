@@ -19,9 +19,10 @@ const (
 )
 
 type permission struct {
-	addr  net.Addr
-	st    permState    // Thread-safe (atomic op)
-	mutex sync.RWMutex // Thread-safe
+	addr      net.Addr
+	st        permState    // Thread-safe (atomic op)
+	requested atomic.Bool  // Set once the permission is requested asynchronously
+	mutex     sync.RWMutex // Thread-safe
 }
 
 func (p *permission) setState(state permState) {

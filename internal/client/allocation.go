@@ -33,6 +33,7 @@ type AllocationConfig struct {
 	PermissionRefreshInterval time.Duration
 	BindingRefreshInterval    time.Duration
 	BindingCheckInterval      time.Duration
+	AsyncCreatePermission     bool
 }
 
 type allocation struct {

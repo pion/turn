@@ -46,6 +46,7 @@ type UDPConn struct {
 	closeCh                chan struct{}     // Thread-safe
 	closeMutex             sync.Mutex        // Thread-safe
 	bindingRefreshInterval time.Duration     // Read-only
+	asyncCreatePermission  bool              // Read-only
 	allocation
 }
 
@@ -56,6 +57,7 @@ func NewUDPConn(config *AllocationConfig) *UDPConn {
 		readCh:                 make(chan *inboundData, maxReadQueueSize),
 		closeCh:                make(chan struct{}),
 		bindingRefreshInterval: defaultBindingRefreshInterval,
+		asyncCreatePermission:  config.AsyncCreatePermission,
 		allocation: allocation{
 			client:      config.Client,
 			relayedAddr: config.RelayedAddr,
@@ -208,6 +210,21 @@ func (c *UDPConn) WriteTo(payload []byte, addr net.Addr) (int, error) { //nolint
 		c.permMap.insert(addr, perm)
 	}
 
+	if c.asyncCreatePermission && perm.state() != permStatePermitted {
+		if perm.requested.CompareAndSwap(false, true) {
+			// The server handles this request before the payload, but its response is ignored. The
+			// goroutine sends another one to find out if the server grants the permission.
+			if err = c.sendCreatePermission(true, addr); err != nil {
+				c.permMap.delete(addr)
+
+				return 0, err
+			}
+			go c.awaitPermission(perm, addr)
+		}
+
+		return c.sendIndication(payload, addr)
+	}
+
 	for range maxRetryAttempts {
 		// c.createPermission() would block, per destination IP (, or perm),
 		// until the perm state becomes "requested". Purpose of this is to
@@ -230,36 +247,48 @@ func (c *UDPConn) WriteTo(payload []byte, addr net.Addr) (int, error) { //nolint
 		bound = c.bindingMgr.create(addr)
 	}
 
-	//nolint:nestif
 	if !bound.ok() {
 		// Try to establish an initial binding with the server.
 		// Writes still occur via indications meanwhile.
 		c.maybeBind(bound)
 
-		// Send data using SendIndication
-		peerAddr := addr2PeerAddress(addr)
-		var msg *stun.Message
-		msg, err = stun.Build(
-			stun.TransactionID,
-			stun.NewType(stun.MethodSend, stun.ClassIndication),
-			proto.Data(payload),
-			peerAddr,
-			stun.Fingerprint,
-		)
-		if err != nil {
-			return 0, err
-		}
-
-		if _, err = c.client.WriteTo(msg.Raw, c.serverAddr); err != nil {
-			return 0, err
-		}
-
-		return len(payload), nil
+		return c.sendIndication(payload, addr)
 	}
 
 	// Binding is ready beyond this point, so send over it.
 	_, err = c.sendChannelData(payload, bound.number)
 	if err != nil {
+		return 0, err
+	}
+
+	return len(payload), nil
+}
+
+func (c *UDPConn) awaitPermission(perm *permission, addr net.Addr) {
+	var err error
+	for range maxRetryAttempts {
+		if err = c.createPermission(perm, addr); !errors.Is(err, errTryAgain) {
+			break
+		}
+	}
+	if err != nil {
+		c.log.Warnf("Failed to create permission for %s: %s", addr, err)
+	}
+}
+
+func (c *UDPConn) sendIndication(payload []byte, addr net.Addr) (int, error) {
+	msg, err := stun.Build(
+		stun.TransactionID,
+		stun.NewType(stun.MethodSend, stun.ClassIndication),
+		proto.Data(payload),
+		addr2PeerAddress(addr),
+		stun.Fingerprint,
+	)
+	if err != nil {
+		return 0, err
+	}
+
+	if _, err = c.client.WriteTo(msg.Raw, c.serverAddr); err != nil {
 		return 0, err
 	}
 
@@ -363,6 +392,10 @@ func addr2PeerAddress(addr net.Addr) proto.PeerAddress {
 // CreatePermissions Issues a CreatePermission request for the supplied addresses
 // as described in https://datatracker.ietf.org/doc/html/rfc5766#section-9
 func (a *allocation) CreatePermissions(addrs ...net.Addr) error {
+	return a.sendCreatePermission(false, addrs...)
+}
+
+func (a *allocation) sendCreatePermission(dontWait bool, addrs ...net.Addr) error {
 	setters := []stun.Setter{
 		stun.TransactionID,
 		stun.NewType(stun.MethodCreatePermission, stun.ClassRequest),
@@ -384,8 +417,8 @@ func (a *allocation) CreatePermissions(addrs ...net.Addr) error {
 		return err
 	}
 
-	trRes, err := a.client.PerformTransactionWithContext(msg, a.serverAddr, false, context.TODO())
-	if err != nil {
+	trRes, err := a.client.PerformTransactionWithContext(msg, a.serverAddr, dontWait, context.TODO())
+	if err != nil || dontWait {
 		return err
 	}
 
