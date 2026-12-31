@@ -19,6 +19,7 @@ import (
 
 type dropRefreshConn struct {
 	net.PacketConn
+	resume      chan struct{}
 	refreshes   atomic.Int32
 	permission  atomic.Bool
 	deallocated atomic.Bool
@@ -41,14 +42,20 @@ func (c *dropRefreshConn) WriteTo(data []byte, addr net.Addr) (int, error) {
 	lifetime, _ := msg.Get(stun.AttrLifetime)
 	if bytes.Equal(lifetime, []byte{0, 0, 0, 0}) {
 		c.deallocated.Store(true)
-	} else {
-		c.refreshes.Add(1)
+	} else if c.refreshes.Add(1) == 2 && c.resume != nil {
+		<-c.resume
 	}
 
 	return len(data), nil
 }
 
 func TestClientUDPAllocationExpiresWithoutRefreshResponse(t *testing.T) {
+	t.Run("silent", func(t *testing.T) { testClientExpiry(t, false) })
+	t.Run("blocked retry", func(t *testing.T) { testClientExpiry(t, true) })
+}
+
+func testClientExpiry(t *testing.T, blockRetry bool) {
+	t.Helper()
 	const lifetime = 2 * time.Second
 	var listen net.ListenConfig
 	endpoint, err := listen.ListenPacket(t.Context(), "udp4", "127.0.0.1:0")
@@ -74,6 +81,9 @@ func TestClientUDPAllocationExpiresWithoutRefreshResponse(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, socket.Close()) }()
 	conn := &dropRefreshConn{PacketConn: socket}
+	if blockRetry {
+		conn.resume = make(chan struct{})
+	}
 	client, err := turn.NewClient(&turn.ClientConfig{
 		Conn:                  conn,
 		TURNServerAddr:        endpoint.LocalAddr().String(),
@@ -99,6 +109,10 @@ func TestClientUDPAllocationExpiresWithoutRefreshResponse(t *testing.T) {
 	require.NoError(t, relay.SetReadDeadline(time.Now().Add(2*lifetime)))
 	_, _, err = relay.ReadFrom(nil)
 	elapsed := time.Since(start)
+	if blockRetry {
+		close(conn.resume)
+		require.EqualValues(t, 2, conn.refreshes.Load(), "expected the second Refresh to block")
+	}
 	require.Positive(t, conn.refreshes.Load(), "expected a Refresh request")
 	require.True(t, conn.permission.Load())
 	var netErr *net.OpError

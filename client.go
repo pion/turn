@@ -952,17 +952,12 @@ func (c *Client) handleChannelData(data []byte) error {
 }
 
 func (c *Client) onRtxTimeout(trKey string, nRtx int) {
-	c.mutexTrMap.Lock()
-	defer c.mutexTrMap.Unlock()
-
-	tr, ok := c.trMap.Find(trKey)
-	if !ok {
-		return // Already gone
-	}
-
 	if nRtx == maxRtxCount {
 		// All retransmissions failed
-		c.trMap.Delete(trKey)
+		tr, ok := c.removeTransaction(trKey)
+		if !ok {
+			return
+		}
 		if !tr.WriteResult(client.TransactionResult{
 			Err: fmt.Errorf("%w %s", errAllRetransmissionsFailed, trKey),
 		}) {
@@ -972,9 +967,22 @@ func (c *Client) onRtxTimeout(trKey string, nRtx int) {
 		return
 	}
 
+	tr, ok := c.trMap.Find(trKey)
+	if !ok {
+		return
+	}
+
+	// A stalled socket must not prevent a response, cancellation or
+	// allocation expiry from completing the transaction.
 	c.log.Tracef("Retransmitting transaction %s to %s (nRtx=%d)",
 		trKey, tr.To, nRtx)
 	_, err := c.conn.WriteTo(tr.Raw, tr.To)
+
+	c.mutexTrMap.Lock()
+	defer c.mutexTrMap.Unlock()
+	if current, pending := c.trMap.Find(trKey); !pending || current != tr {
+		return
+	}
 	if err != nil {
 		c.trMap.Delete(trKey)
 		if !tr.WriteResult(client.TransactionResult{
