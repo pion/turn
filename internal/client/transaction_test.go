@@ -10,6 +10,30 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func TestTransactionMapRetireAllocation(t *testing.T) {
+	transactions := NewTransactionMap()
+	first, second := &TransactionGroup{}, &TransactionGroup{}
+	permission := NewTransaction(&TransactionConfig{Group: first})
+	bind := NewTransaction(&TransactionConfig{Group: first})
+	other := NewTransaction(&TransactionConfig{Group: second})
+	request := NewTransaction(&TransactionConfig{})
+
+	assert.True(t, transactions.Insert("permission", permission))
+	assert.True(t, transactions.Insert("bind", bind))
+	assert.True(t, transactions.Insert("other", other))
+	assert.True(t, transactions.Insert("request", request))
+	transactions.CloseGroup(first)
+
+	assert.Equal(t, 2, transactions.Size())
+	assert.False(t, transactions.Insert("late", NewTransaction(&TransactionConfig{Group: first})))
+	assert.False(t, permission.WriteResult(TransactionResult{}))
+	assert.False(t, bind.WriteResult(TransactionResult{}))
+	assert.True(t, other.WriteResult(TransactionResult{}))
+	assert.True(t, request.WriteResult(TransactionResult{}))
+	transactions.CloseAndDeleteAll()
+	assert.Zero(t, transactions.Size())
+}
+
 func TestTransactionCheckIntegrity(t *testing.T) {
 	integrity := stun.NewLongTermIntegrity("user", "realm", "pass")
 	wrongIntegrity := stun.NewLongTermIntegrity("user", "realm", "wrong")
