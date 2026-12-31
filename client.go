@@ -512,6 +512,9 @@ func (c *Client) AllocateWithContext(ctx context.Context) (net.PacketConn, error
 	if err != nil {
 		return nil, err
 	}
+	if lifetime.Duration == 0 {
+		return nil, errZeroAllocationLifetime
+	}
 
 	relayedAddr := &net.UDPAddr{
 		IP:   relayed.IP,
@@ -536,8 +539,10 @@ func (c *Client) AllocateWithContext(ctx context.Context) (net.PacketConn, error
 		BindingCheckInterval:      c.bindingCheckInterval,
 		AsyncCreatePermission:     c.asyncCreatePermission,
 	})
+	// Publish the allocation before a timer can detach it.
 	c.setRelayedUDPConn(relayedConn)
 	c.setReservationToken(reservationToken)
+	relayedConn.StartTimers()
 
 	return relayedConn, nil
 }

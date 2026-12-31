@@ -40,6 +40,9 @@ type inboundData struct {
 // UDPConn is the implementation of the Conn and PacketConn interfaces for UDP network connections.
 // compatible with net.PacketConn and net.Conn.
 type UDPConn struct {
+	expiresAt time.Time   // Protected by closeMutex
+	expiry    *time.Timer // Protected by closeMutex
+
 	bindingMgr             *bindingManager   // Thread-safe
 	checkBindingsTimer     *PeriodicTimer    // Thread-safe
 	readCh                 chan *inboundData // Thread-safe
@@ -50,9 +53,10 @@ type UDPConn struct {
 	allocation
 }
 
-// NewUDPConn creates a new instance of UDPConn.
+// NewUDPConn creates a UDP allocation. Call StartTimers after registering it.
 func NewUDPConn(config *AllocationConfig) *UDPConn {
 	conn := &UDPConn{
+		expiresAt:              time.Now().Add(config.Lifetime),
 		bindingMgr:             newBindingManager(),
 		readCh:                 make(chan *inboundData, maxReadQueueSize),
 		closeCh:                make(chan struct{}),
@@ -113,17 +117,24 @@ func NewUDPConn(config *AllocationConfig) *UDPConn {
 		bindingCheckInterval,
 	)
 
-	if conn.refreshAllocTimer.Start() {
-		conn.log.Debugf("Started refresh allocation timer")
-	}
-	if conn.refreshPermsTimer.Start() {
-		conn.log.Debugf("Started refresh permission timer")
-	}
-	if conn.checkBindingsTimer.Start() {
-		conn.log.Debugf("Started check bindings timer")
-	}
+	conn.onRenewed = conn.renew
 
 	return conn
+}
+
+// StartTimers starts renewal and expiry independently. A Refresh may
+// still be waiting for its response when the last confirmed grant ends.
+func (c *UDPConn) StartTimers() {
+	c.closeMutex.Lock()
+	defer c.closeMutex.Unlock()
+
+	if c.isClosed() || c.expiry != nil {
+		return
+	}
+	c.expiry = time.AfterFunc(time.Until(c.expiresAt), c.expire)
+	c.refreshAllocTimer.Start()
+	c.refreshPermsTimer.Start()
+	c.checkBindingsTimer.Start()
 }
 
 // ReadFrom reads a packet from the connection,
@@ -320,26 +331,71 @@ func (c *UDPConn) sendIndication(payload []byte, addr net.Addr) (int, error) {
 	return len(payload), nil
 }
 
+// Only a confirmed grant can extend the deadline, even when its duration
+// is unchanged. Late responses must not revive an expired allocation.
+func (c *UDPConn) renew(lifetime time.Duration) error {
+	c.closeMutex.Lock()
+	defer c.closeMutex.Unlock()
+
+	if c.isClosed() {
+		return errClosed
+	}
+	now := time.Now()
+	if lifetime <= 0 || !now.Before(c.expiresAt) {
+		_ = c.closeLocked()
+
+		return errClosed
+	}
+
+	c.expiresAt = now.Add(lifetime)
+	c.expiry.Reset(lifetime)
+	c.refreshAllocTimer.setNextInterval(lifetime / 2)
+	c.setLifetime(lifetime)
+
+	return nil
+}
+
+func (c *UDPConn) expire() {
+	c.closeMutex.Lock()
+	defer c.closeMutex.Unlock()
+
+	// Reset can race a callback which was already waiting for closeMutex.
+	if !c.isClosed() && !time.Now().Before(c.expiresAt) {
+		_ = c.closeLocked()
+	}
+}
+
 // Close closes the connection.
 // Any blocked ReadFrom or WriteTo operations will be unblocked and return errors.
 func (c *UDPConn) Close() error {
 	c.closeMutex.Lock()
 	defer c.closeMutex.Unlock()
 
+	if err := c.closeLocked(); err != nil {
+		return err
+	}
+	if !time.Now().Before(c.expiresAt) {
+		return nil
+	}
+
+	return c.refreshAllocation(0, true /* dontWait=true */)
+}
+
+// closeLocked retires the allocation locally without sending a Refresh.
+func (c *UDPConn) closeLocked() error {
+	if c.isClosed() {
+		return errAlreadyClosed
+	}
+	if c.expiry != nil {
+		c.expiry.Stop()
+	}
 	c.refreshAllocTimer.Stop()
 	c.refreshPermsTimer.Stop()
 	c.checkBindingsTimer.Stop()
-
-	select {
-	case <-c.closeCh:
-		return errAlreadyClosed
-	default:
-		close(c.closeCh)
-	}
-
 	c.client.OnDeallocated(c.relayedAddr)
+	close(c.closeCh)
 
-	return c.refreshAllocation(0, true /* dontWait=true */)
+	return nil
 }
 
 // LocalAddr returns the local network address.

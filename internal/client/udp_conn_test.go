@@ -294,6 +294,7 @@ func TestUDPConn(t *testing.T) { // nolint:maintidx,cyclop,gocyclo
 			Lifetime:    time.Hour,
 			Log:         logging.NewDefaultLoggerFactory().NewLogger("test"),
 		})
+		conn.StartTimers()
 		defer func() { _ = conn.Close() }()
 
 		bound := conn.bindingMgr.create(peerAddr)
@@ -370,6 +371,7 @@ func TestUDPConn(t *testing.T) { // nolint:maintidx,cyclop,gocyclo
 			Lifetime:    time.Hour,
 			Log:         logging.NewDefaultLoggerFactory().NewLogger("test"),
 		})
+		conn.StartTimers()
 		defer func() { _ = conn.Close() }()
 
 		bound := conn.bindingMgr.create(peerAddr)
@@ -426,6 +428,7 @@ func TestUDPConn(t *testing.T) { // nolint:maintidx,cyclop,gocyclo
 			Lifetime:    time.Hour,
 			Log:         logging.NewDefaultLoggerFactory().NewLogger("test"),
 		})
+		conn.StartTimers()
 		defer func() { _ = conn.Close() }()
 
 		bound := conn.bindingMgr.create(peerAddr)

@@ -45,7 +45,9 @@ func (t *PeriodicTimer) Start() bool {
 		canceling := false
 
 		for !canceling {
+			t.mutex.RLock()
 			timer := time.NewTimer(t.interval)
+			t.mutex.RUnlock()
 
 			select {
 			case <-timer.C:
@@ -62,6 +64,15 @@ func (t *PeriodicTimer) Start() bool {
 	}
 
 	return true
+}
+
+// setNextInterval changes the delay used after the current handler returns.
+// It never starts or restarts a stopped timer.
+func (t *PeriodicTimer) setNextInterval(interval time.Duration) {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+
+	t.interval = interval
 }
 
 // Stop stops the timer.

@@ -37,6 +37,8 @@ type AllocationConfig struct {
 }
 
 type allocation struct {
+	onRenewed func(time.Duration) error // Optional, set before UDP timers start.
+
 	client            Client                // Read-only
 	relayedAddr       net.Addr              // Read-only
 	mappedAddr        net.Addr              // Read-only
@@ -99,8 +101,6 @@ func (a *allocation) refreshAllocation(lifetime time.Duration, dontWait bool) er
 		return nil
 	}
 
-	a.log.Debug("Refresh request sent, and waiting response")
-
 	res := trRes.Msg
 	if res.Type.Class == stun.ClassErrorResponse {
 		var code stun.ErrorCodeAttribute
@@ -111,10 +111,14 @@ func (a *allocation) refreshAllocation(lifetime time.Duration, dontWait bool) er
 				return errTryAgain
 			}
 
-			return err
+			return &stun.TurnError{StunMessageType: res.Type, ErrorCodeAttr: code}
 		}
 
 		return fmt.Errorf("%s", res.Type) //nolint:err113
+	}
+
+	if res.Type != stun.NewType(stun.MethodRefresh, stun.ClassSuccessResponse) {
+		return errFailedToRefreshAllocation
 	}
 
 	// Getting lifetime from response
@@ -123,6 +127,9 @@ func (a *allocation) refreshAllocation(lifetime time.Duration, dontWait bool) er
 		return fmt.Errorf("%w: %s", errFailedToGetLifetime, err.Error())
 	}
 
+	if a.onRenewed != nil {
+		return a.onRenewed(updatedLifetime.Duration)
+	}
 	a.setLifetime(updatedLifetime.Duration)
 	a.log.Debugf("Updated lifetime: %d seconds", int(a.lifetime().Seconds()))
 
