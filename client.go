@@ -523,7 +523,7 @@ func (c *Client) AllocateWithContext(ctx context.Context) (net.PacketConn, error
 
 	//nolint: contextcheck
 	relayedConn = client.NewUDPConn(&client.AllocationConfig{
-		Client:                    allocationClient{c},
+		Client:                    c.newAllocationClient(),
 		RelayedAddr:               relayedAddr,
 		MappedAddr:                mappedAddr,
 		ServerAddr:                c.turnServerAddr,
@@ -576,7 +576,7 @@ func (c *Client) AllocateTCPWithContext(ctx context.Context) (*client.TCPAllocat
 	}
 
 	allocation = client.NewTCPAllocation(&client.AllocationConfig{
-		Client:      allocationClient{c},
+		Client:      allocationClient{Client: c},
 		RelayedAddr: relayedAddr,
 		MappedAddr:  mappedAddr,
 		ServerAddr:  c.turnServerAddr,
@@ -627,7 +627,33 @@ func (c *Client) PerformTransaction(msg *stun.Message, to net.Addr, ignoreResult
 func (c *Client) PerformTransactionWithContext(msg *stun.Message, to net.Addr, ignoreResult bool, ctx context.Context) (client.TransactionResult,
 	error,
 ) {
+	return allocationClient{Client: c}.PerformTransactionWithContext(msg, to, ignoreResult, ctx)
+}
+
+// Each UDP allocation has its own pending requests, even when the underlying
+// client and socket are reused for a subsequent allocation.
+type allocationClient struct {
+	*Client
+	group *client.TransactionGroup
+	key   stun.MessageIntegrity
+}
+
+func (c *Client) newAllocationClient() allocationClient {
+	return allocationClient{Client: c, group: &client.TransactionGroup{}, key: c.integrity}
+}
+
+func (c allocationClient) PerformTransactionWithContext(
+	msg *stun.Message, to net.Addr, ignoreResult bool, ctx context.Context,
+) (client.TransactionResult, error) {
 	if err := ctx.Err(); err != nil {
+		return client.TransactionResult{}, err
+	}
+
+	// The allocation's final Refresh(0) is best effort. Never retransmit
+	// a delete on a socket that may already carry a new allocation.
+	if c.group != nil && ignoreResult {
+		_, err := c.WriteTo(msg.Raw, to)
+
 		return client.TransactionResult{}, err
 	}
 
@@ -644,9 +670,25 @@ func (c *Client) PerformTransactionWithContext(msg *stun.Message, to net.Addr, i
 	return res, res.Err
 }
 
-// allocationClient lets allocations start transactions without exposing
-// the internal transaction type on the public Client.
-type allocationClient struct{ *Client }
+// Forget only the allocation that completed. An outstanding response from
+// an old allocation must not detach a replacement or another transport.
+func (c allocationClient) OnDeallocated(addr net.Addr) {
+	if c.group != nil {
+		c.mutexTrMap.Lock()
+		c.trMap.CloseGroup(c.group)
+		c.mutexTrMap.Unlock()
+	}
+
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	if c.relayedConn != nil && c.relayedConn.LocalAddr() == addr {
+		c.relayedConn = nil
+	}
+	if c.tcpAllocation != nil && c.tcpAllocation.Addr() == addr {
+		c.tcpAllocation = nil
+	}
+}
 
 func (c allocationClient) StartTransaction(msg *stun.Message, to net.Addr) (*client.Transaction, error) {
 	return c.startTransaction(msg, to, false)
@@ -654,7 +696,7 @@ func (c allocationClient) StartTransaction(msg *stun.Message, to net.Addr) (*cli
 
 // startTransaction sends a STUN request and returns without waiting for the response.
 // Unless ignoreResult is set, the result can be read from the returned transaction.
-func (c *Client) startTransaction(msg *stun.Message, to net.Addr, ignoreResult bool) (*client.Transaction, error) {
+func (c allocationClient) startTransaction(msg *stun.Message, to net.Addr, ignoreResult bool) (*client.Transaction, error) {
 	trKey := b64.StdEncoding.EncodeToString(msg.TransactionID[:])
 
 	raw := make([]byte, len(msg.Raw))
@@ -662,9 +704,14 @@ func (c *Client) startTransaction(msg *stun.Message, to net.Addr, ignoreResult b
 
 	var integrity stun.MessageIntegrity
 	if msg.Contains(stun.AttrMessageIntegrity) {
-		integrity = append(stun.MessageIntegrity{}, c.integrity...)
+		key := c.key
+		if c.group == nil {
+			key = c.integrity
+		}
+		integrity = append(stun.MessageIntegrity{}, key...)
 	}
 	tr := client.NewTransaction(&client.TransactionConfig{
+		Group:        c.group,
 		Integrity:    integrity,
 		Key:          trKey,
 		Raw:          raw,
@@ -673,7 +720,9 @@ func (c *Client) startTransaction(msg *stun.Message, to net.Addr, ignoreResult b
 		IgnoreResult: ignoreResult,
 	})
 
-	c.trMap.Insert(trKey, tr)
+	if !c.trMap.Insert(trKey, tr) {
+		return nil, net.ErrClosed
+	}
 
 	c.log.Tracef("Start %s transaction %s to %s", msg.Type, trKey, tr.To)
 	_, err := c.conn.WriteTo(tr.Raw, to)

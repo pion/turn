@@ -19,13 +19,22 @@ import (
 
 type dropRefreshConn struct {
 	net.PacketConn
-	refreshed   atomic.Bool
+	refreshes   atomic.Int32
+	permission  atomic.Bool
 	deallocated atomic.Bool
 }
 
 func (c *dropRefreshConn) WriteTo(data []byte, addr net.Addr) (int, error) {
 	var msg stun.Message
-	if stun.Decode(data, &msg) != nil || msg.Type != stun.NewType(stun.MethodRefresh, stun.ClassRequest) {
+	if stun.Decode(data, &msg) != nil {
+		return c.PacketConn.WriteTo(data, addr)
+	}
+	if msg.Type == stun.NewType(stun.MethodCreatePermission, stun.ClassRequest) {
+		c.permission.Store(true)
+
+		return len(data), nil
+	}
+	if msg.Type != stun.NewType(stun.MethodRefresh, stun.ClassRequest) {
 		return c.PacketConn.WriteTo(data, addr)
 	}
 
@@ -33,7 +42,7 @@ func (c *dropRefreshConn) WriteTo(data []byte, addr net.Addr) (int, error) {
 	if bytes.Equal(lifetime, []byte{0, 0, 0, 0}) {
 		c.deallocated.Store(true)
 	} else {
-		c.refreshed.Store(true)
+		c.refreshes.Add(1)
 	}
 
 	return len(data), nil
@@ -70,6 +79,7 @@ func TestClientUDPAllocationExpiresWithoutRefreshResponse(t *testing.T) {
 		TURNServerAddr:        endpoint.LocalAddr().String(),
 		Username:              "test",
 		Password:              "pass",
+		RTO:                   200 * time.Millisecond,
 		AsyncCreatePermission: true, // A server-side permission error must not cause WriteTo to fail.
 	})
 	require.NoError(t, err)
@@ -81,17 +91,28 @@ func TestClientUDPAllocationExpiresWithoutRefreshResponse(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = relay.Close() }()
 
+	// A request still awaiting a reply must retire with its allocation.
+	pending := make(chan error, 1)
+	go func() { pending <- client.CreatePermission(socket.LocalAddr()) }()
+
 	// A pending read should fail at expiry, before the fallback deadline.
 	require.NoError(t, relay.SetReadDeadline(time.Now().Add(2*lifetime)))
 	_, _, err = relay.ReadFrom(nil)
 	elapsed := time.Since(start)
-	require.True(t, conn.refreshed.Load(), "expected a Refresh request")
+	require.Positive(t, conn.refreshes.Load(), "expected a Refresh request")
+	require.True(t, conn.permission.Load())
 	var netErr *net.OpError
 	require.ErrorAs(t, err, &netErr)
 	require.False(t, netErr.Timeout(), "ReadFrom timed out after %v", elapsed)
 	require.GreaterOrEqual(t, elapsed, lifetime)
 	_, err = relay.WriteTo([]byte("test"), socket.LocalAddr())
 	require.Error(t, err)
+	select {
+	case err = <-pending:
+		require.Error(t, err)
+	case <-time.After(300 * time.Millisecond):
+		require.FailNow(t, "CreatePermission still pending after the UDP allocation expired")
+	}
 
 	// The server and client have independent expiry timers.
 	require.Eventually(t, func() bool { return server.AllocationCount() == 0 }, time.Second, time.Millisecond)
@@ -99,4 +120,8 @@ func TestClientUDPAllocationExpiresWithoutRefreshResponse(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, next.Close()) }()
 	require.False(t, conn.deallocated.Load(), "expiry sent Refresh(0)")
+	// With the configured RTO the old Refresh would be retried ~400 ms
+	// after expiry. The new allocation first refreshes after a full second.
+	count := conn.refreshes.Load()
+	require.Never(t, func() bool { return conn.refreshes.Load() != count }, 650*time.Millisecond, time.Millisecond)
 }

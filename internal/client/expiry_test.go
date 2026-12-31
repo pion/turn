@@ -88,6 +88,34 @@ func TestUDPConnConfirmedLifetime(t *testing.T) {
 	require.False(t, sentDelete)
 }
 
+func TestUDPConnExpiryDuringPermission(t *testing.T) {
+	var conn *UDPConn
+	var sent atomic.Bool
+	conn = newExpiryConn(t, &mockClient{
+		performTransaction: func(msg *stun.Message, _ net.Addr, _ bool, _ context.Context) (TransactionResult, error) {
+			// The response is ready when the allocation expires, but the
+			// writer has not resumed yet.
+			if msg.Type.Method == stun.MethodCreatePermission {
+				conn.closeMutex.Lock()
+				conn.expiresAt = time.Now().Add(-time.Second)
+				conn.closeMutex.Unlock()
+				conn.expire()
+			}
+
+			return TransactionResult{Msg: stun.MustBuild(stun.NewType(msg.Type.Method, stun.ClassSuccessResponse))}, nil
+		},
+		writeTo: func(b []byte, _ net.Addr) (int, error) {
+			sent.Store(true)
+
+			return len(b), nil
+		},
+	})
+	n, err := conn.WriteTo([]byte("test"), &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 50002})
+	require.ErrorIs(t, err, errClosed)
+	require.Zero(t, n)
+	require.False(t, sent.Load())
+}
+
 func TestUDPConnLateRenewalAndClose(t *testing.T) {
 	var retired, deletes atomic.Int32
 	conn := newExpiryConn(t, &mockClient{

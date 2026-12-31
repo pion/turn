@@ -24,8 +24,15 @@ type TransactionResult struct {
 	Err     error
 }
 
+// TransactionGroup identifies requests belonging to a single allocation.
+// Its state is protected by the owning TransactionMap's mutex.
+type TransactionGroup struct {
+	closed bool
+}
+
 // TransactionConfig is a set of config params used by NewTransaction.
 type TransactionConfig struct {
+	Group        *TransactionGroup
 	Integrity    stun.MessageIntegrity
 	Key          string
 	Raw          []byte
@@ -36,6 +43,7 @@ type TransactionConfig struct {
 
 // Transaction represents a transaction.
 type Transaction struct {
+	group      *TransactionGroup
 	Key        string        // Read-only
 	Raw        []byte        // Read-only
 	To         net.Addr      // Read-only
@@ -57,6 +65,7 @@ func NewTransaction(config *TransactionConfig) *Transaction {
 	}
 
 	return &Transaction{
+		group:    config.Group,
 		Key:      config.Key,      // Read-only
 		Raw:      config.Raw,      // Read-only
 		To:       config.To,       // Read-only
@@ -201,6 +210,9 @@ func (m *TransactionMap) Insert(key string, tr *Transaction) bool {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 
+	if tr.group != nil && tr.group.closed {
+		return false
+	}
 	m.trMap[key] = tr
 
 	return true
@@ -226,10 +238,23 @@ func (m *TransactionMap) Delete(key string) {
 
 // CloseAndDeleteAll closes and deletes all transactions.
 func (m *TransactionMap) CloseAndDeleteAll() {
+	m.CloseGroup(nil)
+}
+
+// CloseGroup stops outstanding requests and prevents late registrations.
+// A nil group selects every transaction in the map.
+func (m *TransactionMap) CloseGroup(group *TransactionGroup) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 
+	if group != nil {
+		group.closed = true
+	}
 	for trKey, tr := range m.trMap {
+		if group != nil && tr.group != group {
+			continue
+		}
+		tr.StopRtxTimer()
 		tr.Close()
 		delete(m.trMap, trKey)
 	}

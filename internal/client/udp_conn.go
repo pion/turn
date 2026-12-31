@@ -226,19 +226,20 @@ func (c *UDPConn) WriteTo(payload []byte, addr net.Addr) (int, error) { //nolint
 	}
 
 	perm := c.permMap.getOrCreate(addr)
-	if c.asyncCreatePermission && perm.state() != permStatePermitted {
+	async := c.asyncCreatePermission && perm.state() != permStatePermitted
+	if async {
 		if err = c.requestPermission(perm, addr); err != nil {
 			return 0, err
 		}
-
-		return c.sendIndication(payload, addr)
-	}
-
-	// c.createPermission() would block, per destination IP (, or perm),
-	// until the perm state becomes "permitted". Purpose of this is to
-	// guarantee the order of packets (within the same perm).
-	if err = c.createPermission(perm, addr); err != nil {
+	} else if err = c.createPermission(perm, addr); err != nil {
 		return 0, err
+	}
+	// The allocation may have expired while permission was pending.
+	if c.isClosed() {
+		return 0, errClosed
+	}
+	if async {
+		return c.sendIndication(payload, addr)
 	}
 
 	// Bind channel
