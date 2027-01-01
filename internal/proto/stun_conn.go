@@ -35,8 +35,8 @@ const (
 // If the buffer isn't a valid STUN or ChannelData packet,
 // or the length doesn't match return false.
 func consumeSingleTURNFrame(b []byte) (int, error) {
-	// Too short to determine if ChannelData or STUN
-	if len(b) < 9 {
+	// An empty ChannelData frame consists of just its four-byte header.
+	if len(b) < channelDataHeaderSize {
 		return 0, errIncompleteTURNFrame
 	}
 
