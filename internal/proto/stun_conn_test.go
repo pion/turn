@@ -192,6 +192,32 @@ func TestConsumeSingleTURNFrameLengthOverflow(t *testing.T) {
 	})
 }
 
+func TestConsumeSingleTURNFrameFragments(t *testing.T) {
+	frames := map[string][]byte{
+		"empty ChannelData":   channelDataFrame(0, 4),
+		"1 byte ChannelData":  channelDataFrame(1, 8),
+		"2 bytes ChannelData": channelDataFrame(2, 8),
+		"3 bytes ChannelData": channelDataFrame(3, 8),
+		"4 bytes ChannelData": channelDataFrame(4, 8),
+		"STUN header":         stun.MustBuild(stun.BindingRequest).Raw,
+	}
+
+	for name, frame := range frames {
+		t.Run(name, func(t *testing.T) {
+			// Wait for the entire frame, including any padding, but no more.
+			for size := range frame {
+				n, err := consumeSingleTURNFrame(frame[:size])
+				assert.ErrorIs(t, err, errIncompleteTURNFrame, "prefix length %d", size)
+				assert.Zero(t, n)
+			}
+
+			n, err := consumeSingleTURNFrame(frame)
+			assert.NoError(t, err)
+			assert.Equal(t, len(frame), n)
+		})
+	}
+}
+
 func TestConsumeSingleTURNFrame(t *testing.T) {
 	type testCase struct {
 		data []byte
